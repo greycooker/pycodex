@@ -1,7 +1,10 @@
+import atexit
 import os
 import sys
+import threading
 import typing
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 from .model import (
     ResponsesModelClient,
@@ -13,8 +16,12 @@ from .utils.http_headers import build_http_headers
 if typing.TYPE_CHECKING:
     from responses_server import ManagedResponseServer
 
+    from .context import ContextConfig
+
 LOCAL_RESPONSES_SERVER_API_KEY_ENV = "PYCODEX_LOCAL_RESPONSES_SERVER_KEY"
 CLI_ORIGINATOR = "codex-tui"
+_SHARED_COMPAT_SERVERS: "typing.Dict[tuple, ManagedResponseServer]" = {}
+_SHARED_COMPAT_SERVERS_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -91,6 +98,7 @@ def build_model(
     timeout_seconds: "float" = 120.0,
     managed_responses_base_url: "typing.Union[str, None]" = None,
     vllm_endpoint: "typing.Union[str, None]" = None,
+    share_compat_server: "bool" = False,
 ) -> "ModelBootstrapResult":
     compat_api = provider_config.compat_api
     if vllm_endpoint is not None and compat_api not in ("none", "chat_completions"):
@@ -114,6 +122,7 @@ def build_model(
             ),
         )
     managed_server = None
+    shared_server = None
     url, key_env = provider_config.base_url, provider_config.api_key_env
     if managed_responses_base_url is not None:
         url, key_env = (
@@ -131,6 +140,8 @@ def build_model(
                 model_provider="vllm",
                 http_headers=headers,
             )
+        elif share_compat_server:
+            shared_server = _shared_compat_server(provider_config, compat_api, headers)
         else:
             managed_server = launch_chat_completion_compat_server(
                 provider_config.base_url,
@@ -140,7 +151,7 @@ def build_model(
                 http_headers=headers,
             )
         url, key_env = (
-            managed_server.base_url,
+            (shared_server or managed_server).base_url,
             LOCAL_RESPONSES_SERVER_API_KEY_ENV,
         )
         os.environ.setdefault(LOCAL_RESPONSES_SERVER_API_KEY_ENV, "dummy")
@@ -166,3 +177,62 @@ def build_model(
             managed_server.stop()
         raise
     return ModelBootstrapResult(client, managed_server)
+
+
+def _shared_compat_server(provider_config, compat_api, headers):
+    """Reuse one process-lifetime compat server per upstream endpoint."""
+    key = (
+        provider_config.base_url, provider_config.api_key_env,
+        provider_config.provider_name, compat_api, tuple(sorted(headers.items())),
+    )
+    with _SHARED_COMPAT_SERVERS_LOCK:
+        server = _SHARED_COMPAT_SERVERS.get(key)
+        if server is None:
+            server = launch_chat_completion_compat_server(
+                provider_config.base_url,
+                provider_config.api_key_env,
+                model_provider=provider_config.provider_name,
+                outcomming_api=compat_api,
+                http_headers=headers,
+            )
+            _SHARED_COMPAT_SERVERS[key] = server
+            atexit.register(server.stop)
+        return server
+
+
+class ProfileModelFactory:
+    """Build model clients for child agents from named Codex profiles."""
+
+    def __init__(
+        self,
+        config_path: "typing.Union[str, Path]",
+        timeout_seconds: "float" = 120.0,
+    ) -> "None":
+        self.config_path = Path(config_path).expanduser()
+        self.timeout_seconds = timeout_seconds
+
+    def profiles(self) -> "typing.List[str]":
+        from .utils.codex_config import list_codex_profiles
+
+        try:
+            return list_codex_profiles(self.config_path)
+        except (OSError, ValueError):
+            return []
+
+    def __call__(
+        self, profile: "str",
+    ) -> "typing.Tuple[ResponsesModelClient, ContextConfig]":
+        from .config import CodexConfig
+
+        if profile not in self.profiles():
+            raise ValueError("unknown profile: {0!r}; available: {1}".format(
+                profile, ", ".join(self.profiles()) or "none",
+            ))
+        config = CodexConfig.from_env(
+            self.config_path, profile, use_default_profile=False,
+        )
+        bootstrap = build_model(
+            config.provider, timeout_seconds=self.timeout_seconds,
+            share_compat_server=True,
+        )
+        return bootstrap.client, config.context

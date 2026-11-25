@@ -20,7 +20,7 @@ from starlette.responses import (
 )
 from starlette.routing import Route
 
-from pycodex.bootstrap import build_model, configure_loguru
+from pycodex.bootstrap import ProfileModelFactory, build_model, configure_loguru
 from pycodex.config import CodexConfig, DEFAULT_CODEX_CONFIG_PATH
 from pycodex.events import IDLE_SLEEPING_STATUS
 from pycodex.multi_agents import AgentsManager
@@ -509,6 +509,7 @@ def _build_workspace_entry(
         )
         runtime = AgentsManager(
             bootstrap.client, context_config, args.toolset,
+            model_factory=ProfileModelFactory(args.config, args.timeout_seconds),
         ).create_root_runtime()
         register_feishu_commands(runtime)
         return WorkspaceInteractiveSession(

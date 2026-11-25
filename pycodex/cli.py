@@ -21,7 +21,7 @@ from prompt_toolkit.filters import has_completions, has_focus
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.patch_stdout import patch_stdout
 
-from .bootstrap import build_model, configure_loguru
+from .bootstrap import ProfileModelFactory, build_model, configure_loguru
 from .config import CodexConfig, DEFAULT_CODEX_CONFIG_PATH
 from .events import DEFAULT_MAIN_PROMPT, EventDisplay
 from .model import ModelControl
@@ -150,7 +150,10 @@ async def run_cli(args):
             config.context,
             base_instructions_override=args.system_prompt,
         )
-        runtime = AgentsManager(bootstrap.client, context_config).create_root_runtime()
+        runtime = AgentsManager(
+            bootstrap.client, context_config,
+            model_factory=ProfileModelFactory(config_path, args.timeout_seconds),
+        ).create_root_runtime()
         phase("create_root_runtime:done")
         if should_run_interactive(args.prompt, sys.stdin.isatty()):
             return await run_interactive_session(runtime, args.json, str(config_path))

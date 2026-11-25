@@ -30,6 +30,7 @@ from .send_message_tool import SendMessageTool
 from .shell_command_tool import ShellCommandTool
 from .shell_tool import ShellTool
 from .spawn_agent_tool import SpawnAgentTool
+from .spawn_profile_agent_tool import SpawnProfileAgentTool
 from .unified_exec_manager import UnifiedExecManager
 from .update_plan_tool import UpdatePlanTool
 from .view_image_tool import ViewImageTool
@@ -67,6 +68,9 @@ def get_tools(
         InterruptAgentTool(agents_manager),
         ListAgentsTool(agents_manager),
     )
+    profiles_of = getattr(agents_manager, "available_profiles", None)
+    if profiles_of is not None and profiles_of():
+        agent_tools += (SpawnProfileAgentTool(agents_manager),)
     apply_patch_tool = ApplyPatchTool()
     exec_command_tool = ExecCommandTool(unified_exec_manager)
     write_stdin_tool = WriteStdinTool(unified_exec_manager)
@@ -140,6 +144,7 @@ __all__ = [
     "ShellTool",
     "SleepTool",
     "SpawnAgentTool",
+    "SpawnProfileAgentTool",
     "ToolContext",
     "ToolRegistry",
     "UnifiedExecManager",

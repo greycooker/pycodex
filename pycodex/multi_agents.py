@@ -40,6 +40,7 @@ class AgentsManager:
         context_config: "ContextConfig",
         toolset: "typing.Union[typing.Iterable[str], None]" = None,
         tools_factory=get_tools,
+        model_factory=None,
     ) -> "None":
         self._runtimes: "OrderedDict[str, AgentRuntime]" = OrderedDict()
         self._closing_children = {}
@@ -48,6 +49,12 @@ class AgentsManager:
         self._context_config = context_config
         self._root_toolset = None if toolset is None else tuple(toolset)
         self._tools_factory = tools_factory
+        self._model_factory = model_factory
+
+    def available_profiles(self) -> "typing.List[str]":
+        if self._model_factory is None:
+            return []
+        return list(self._model_factory.profiles())
 
     def build_agent(
         self,
@@ -56,6 +63,7 @@ class AgentsManager:
         model_override=None,
         reasoning_effort_override=None,
         initial_history=(),
+        profile=None,
     ) -> "Agent":
         session_id = uuid7_string()
         runtime_environment = create_agent_runtime_environment()
@@ -68,7 +76,13 @@ class AgentsManager:
             )
         else:
             parent_agent = self._runtimes[parent_agent_id].agent
-            model_client = parent_agent.model_client.with_overrides(
+            base_client = parent_agent.model_client
+            profile_context = None
+            if profile is not None:
+                if self._model_factory is None:
+                    raise ValueError("profile-based spawning is not configured")
+                base_client, profile_context = self._model_factory(profile)
+            model_client = base_client.with_overrides(
                 model_override,
                 reasoning_effort_override,
                 session_id=session_id,
@@ -79,6 +93,16 @@ class AgentsManager:
                 cwd=parent_agent.context_manager.cwd,
                 base_instructions=parent_agent.context_manager.resolve_base_instructions(),
             )
+            if profile_context is not None:
+                context_config = replace(
+                    context_config,
+                    model_slug=profile_context.model_slug,
+                    model_context_window=profile_context.model_context_window,
+                    model_auto_compact_token_limit=(
+                        profile_context.model_auto_compact_token_limit
+                    ),
+                    code_mode_only=profile_context.code_mode_only,
+                )
             toolset = parent_agent.tool_registry.names()
             session_file_path = None
         return Agent(
@@ -98,11 +122,13 @@ class AgentsManager:
 
     def _create_runtime(
         self, parent_agent_id, agent_path, model, reasoning_effort, history,
+        profile=None,
     ):
         from .runtime import AgentRuntime
 
         agent = self.build_agent(
             parent_agent_id, agent_path, model, reasoning_effort, history,
+            profile=profile,
         )
         if agent.agent_id in self._runtimes:
             raise ValueError("agent is already registered: " + agent.agent_id)
@@ -243,6 +269,7 @@ class AgentsManager:
         reasoning_effort: "typing.Union[str, None]" = None,
         history: "typing.Tuple[ConversationItem, ...]" = (),
         encrypted: "bool" = False,
+        profile: "typing.Union[str, None]" = None,
     ) -> "str":
         if not re.fullmatch(r"[a-z0-9_]+", task_name):
             raise ValueError("task_name must contain lowercase letters, digits, or underscores")
@@ -252,6 +279,11 @@ class AgentsManager:
             raise ValueError("Empty message can't be sent to an agent")
         if fork_turns not in ("all", "none"):
             raise ValueError("fork_turns must be `none` or `all`")
+        if profile is not None and fork_turns != "none":
+            raise ValueError(
+                "spawning with a profile requires fork_turns=\"none\"; put the "
+                "needed context in the message"
+            )
         if self._spawn_lock is None:
             self._spawn_lock = asyncio.Lock()
         async with self._spawn_lock:
@@ -276,6 +308,7 @@ class AgentsManager:
             runtime = self._create_runtime(
                 caller_agent_id, agent_path, model, reasoning_effort,
                 fork_context.history if fork_context is not None else (),
+                profile=profile,
             )
             if fork_context is not None:
                 runtime.agent.context_manager.inherit_fork_context(
