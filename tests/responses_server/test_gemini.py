@@ -425,6 +425,41 @@ def test_zero_argument_call_preserves_its_signed_native_part():
     assert items[0]["provider_data"][0]["part"] == part
 
 
+@pytest.mark.parametrize("split_finish", [False, True])
+def test_vertex_open_calls_close_at_next_call_part_or_finish(split_finish):
+    stream = [
+        _response([{"functionCall": {"id": "a", "name": "run", "args": None},
+                    "thoughtSignature": "signed"}], finish=None),
+        _response([{"functionCall": {"name": "", "args": None, "partialArgs": [
+            {"jsonPath": "$.cmd", "stringValue": "echo hi", "willContinue": True},
+        ]}}], finish=None),
+        _response([{"functionCall": {"name": "", "args": None, "partialArgs": [
+            {"jsonPath": "$.cmd", "stringValue": " there"},
+        ]}}], finish=None),
+        _response([{"functionCall": {"name": "", "args": None, "partialArgs": [
+            {"jsonPath": "$.n", "numberValue": 3},
+        ]}}], finish=None),
+        _response([{"functionCall": {"id": "b", "name": "run", "args": None}}], finish=None),
+        _response([{"functionCall": {"name": "", "args": None, "partialArgs": [
+            {"jsonPath": "$.cmd", "stringValue": "pwd"},
+        ]}}], finish=None),
+        _response([{"functionCall": {"name": "", "args": None}}], finish=None),
+    ]
+    if split_finish:
+        stream += [_response([{}], finish=None), _response([], finish="STOP")]
+    else:
+        stream.append(_response([{}]))
+    with _bridge([stream]) as (client, captures):
+        items = _check_lifecycle(_post(client, {
+            "model": "gemini-test", "input": [], "tools": [_tool("run")],
+        }))
+    calls = [item for item in items if item.get("type") == "function_call"]
+    assert [(c["call_id"], json.loads(c["arguments"])) for c in calls] == [
+        ("a", {"cmd": "echo hi there", "n": 3}),
+        ("b", {"cmd": "pwd"}),
+    ]
+
+
 @pytest.mark.parametrize("parts,error", [
     ([{"functionCall": {}}], "invalid Gemini function call"),
     ([{"functionCall": {"name": "run", "willContinue": True}}], "incomplete function call"),

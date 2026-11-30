@@ -161,10 +161,15 @@ def iter_chat_chunks(payload, state):
             raise GeminiAPIAdapterError("Gemini generation ended with {}".format(finish))
         for part in candidate.get("content", {}).get("parts", []):
             if "functionCall" in part:
-                chunk = _consume_function_call(part, state)
-                if chunk is not None:
+                for chunk in _consume_function_call(part, state):
                     yield chunk
-            elif "text" in part or "thoughtSignature" in part:
+                continue
+            if not part:
+                continue
+            chunk = _close_open_function_call(state)
+            if chunk is not None:
+                yield chunk
+            if "text" in part or "thoughtSignature" in part:
                 entry = {"provider": "gemini", "part": deepcopy(part)}
                 state.setdefault("provider_data", []).append(entry)
                 text = part.get("text", "")
@@ -179,6 +184,9 @@ def iter_chat_chunks(payload, state):
                     ", ".join(sorted(part)),
                 ))
         if finish:
+            chunk = _close_open_function_call(state)
+            if chunk is not None:
+                yield chunk
             if "function_call" in state:
                 raise GeminiAPIAdapterError("Gemini stream ended with an incomplete function call")
             state["finished"] = True
@@ -208,8 +216,19 @@ def iter_chat_chunks(payload, state):
 
 
 def _consume_function_call(part, state):
-    call = part["functionCall"]
+    raw = part["functionCall"]
+    # Vertex streams calls as {"name", "args": null} followed by fragments with
+    # an empty name and partialArgs, ending at the next part or finishReason.
+    call = {
+        key: value for key, value in raw.items()
+        if not (key == "args" and value is None) and not (key == "name" and value == "")
+    }
     active = state.get("function_call")
+    if active is not None and active.get("open") and "name" in call:
+        chunk = _close_open_function_call(state)
+        if chunk is not None:
+            yield chunk
+        active = None
     if active is None:
         if not isinstance(call.get("name"), str) or not call["name"] or not isinstance(call.get("args", {}), dict):
             raise GeminiAPIAdapterError("invalid Gemini function call")
@@ -219,7 +238,10 @@ def _consume_function_call(part, state):
                  "call_id": call.get("id") or "call_" + uuid.uuid4().hex}
         state.setdefault("provider_data", []).append(entry)
         state["tool_index"] = state.get("tool_index", -1) + 1
-        active = {"entry": entry, "pending": {}}
+        active = {
+            "entry": entry, "pending": {},
+            "open": "args" in raw and raw["args"] is None and "willContinue" not in raw,
+        }
         state["function_call"] = active
         state["last_call_id"] = entry["call_id"]
     else:
@@ -235,8 +257,22 @@ def _consume_function_call(part, state):
             })
     for partial in call.get("partialArgs", []):
         _consume_partial_argument(partial, native.setdefault("args", {}), active["pending"])
-    if call.get("willContinue", False):
+    if call.get("willContinue", False) or active["open"]:
+        return
+    chunk = _finish_function_call(state)
+    yield chunk
+
+
+def _close_open_function_call(state):
+    active = state.get("function_call")
+    if active is None or not active.get("open"):
         return None
+    return _finish_function_call(state)
+
+
+def _finish_function_call(state):
+    active = state["function_call"]
+    native = active["entry"]["part"]["functionCall"]
     if active["pending"]:
         raise GeminiAPIAdapterError("Gemini function call ended with incomplete arguments")
     del state["function_call"]
